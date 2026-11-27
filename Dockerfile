@@ -1,37 +1,45 @@
 # syntax=docker/dockerfile:1.7
+# Production template for npm-based Next.js applications using output: 'standalone'.
+# Keep the Node major version aligned with your application's supported runtime.
 
-FROM node:24-bookworm-slim AS dependencies
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci
-
-FROM node:24-bookworm-slim AS builder
+FROM node:24-alpine AS base
+RUN apk add --no-cache libc6-compat
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
-COPY --from=dependencies /app/node_modules ./node_modules
-COPY . .
-ARG SITE_URL=
-RUN SITE_URL="$SITE_URL" npm run build
 
-FROM node:24-bookworm-slim AS runner
+FROM base AS deps
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+
+FROM base AS builder
+ARG NEXT_PUBLIC_WEB3FORMS_ACCESS_KEY=""
+ENV NEXT_PUBLIC_WEB3FORMS_ACCESS_KEY=${NEXT_PUBLIC_WEB3FORMS_ACCESS_KEY}
+
+# Optional public canonical origin for build-time metadata, canonical URLs and sitemap generation.
+# The value is supplied by the site's GitHub Actions repository variable (e.g. Pause: SITE_URL).
+ARG SITE_URL=""
+ENV SITE_URL=${SITE_URL}
+
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN npm run build
+
+FROM node:24-alpine AS runner
 WORKDIR /app
-ARG VCS_REF=unknown
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0
-LABEL org.opencontainers.image.source="https://github.com/alizabetpoor/pause" \
-      org.opencontainers.image.revision="$VCS_REF"
 
-RUN chown node:node /app
-USER node
+RUN apk add --no-cache libc6-compat \
+    && addgroup --system --gid 1001 nodejs \
+    && adduser --system --uid 1001 nextjs
 
-COPY --from=builder --chown=node:node /app/public ./public
-COPY --from=builder --chown=node:node /app/.next/standalone ./
-COPY --from=builder --chown=node:node /app/.next/static ./.next/static
+# Standard create-next-app projects include public/. If yours does not, create an empty public/ directory.
+COPY --from=builder --chown=nextjs:nodejs /app/public ./public
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
+USER nextjs
 EXPOSE 3000
-HEALTHCHECK --interval=20s --timeout=5s --start-period=45s --retries=4 \
-  CMD node -e "fetch('http://127.0.0.1:3000/').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"
-
 CMD ["node", "server.js"]
